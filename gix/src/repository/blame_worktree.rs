@@ -85,7 +85,7 @@ impl Repository {
                     },
                 )?;
                 cache.set_resource(
-                    self.object_hash().null(),
+                    None,
                     mode,
                     &file_path,
                     gix_diff::blob::ResourceKind::NewOrDestination,
@@ -179,7 +179,7 @@ impl Repository {
                         rewrites,
                     }),
                     &mut gix_pathspec::Search::from_specs([], None, workdir)?,
-                    &mut |_, _, _, _| false,
+                    &mut |_, _, _, _| Ok(()),
                 )?;
             }
             origins.push(gix_blame::PreviousOrigin {
