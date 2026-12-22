@@ -43,10 +43,12 @@ where
         }
 
         let mut searched = None;
+        let mut cursor = load_index::IndexCursor::default();
         'outer: loop {
             {
                 let marker = snapshot.marker;
-                'indices: for (mut idx, index) in snapshot.indices.iter_mut().enumerate() {
+                'indices: for mut idx in cursor.take_indices(snapshot.indices.len()) {
+                    let index = &mut snapshot.indices[idx];
                     if let Some(handle::index_lookup::Outcome {
                         object_index:
                             handle::IndexForObjectInPack {
@@ -176,7 +178,7 @@ where
 
             match self.store.load_one_index(self.index_ctx(snapshot.marker))? {
                 Some(new_snapshot) => {
-                    *snapshot = new_snapshot;
+                    cursor = snapshot.resume_after_miss(new_snapshot);
                     self.clear_cache();
                 }
                 None => return Ok(None),

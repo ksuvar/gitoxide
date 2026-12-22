@@ -139,10 +139,12 @@ where
         }
 
         let mut searched = None;
+        let mut cursor = load_index::IndexCursor::default();
         'outer: loop {
             {
                 let marker = snapshot.marker;
-                'indices: for (mut idx, index) in snapshot.indices.iter_mut().enumerate() {
+                'indices: for mut idx in cursor.take_indices(snapshot.indices.len()) {
+                    let index = &mut snapshot.indices[idx];
                     if let Some(handle::index_lookup::Outcome {
                         object_index:
                             handle::IndexForObjectInPack {
@@ -333,7 +335,7 @@ where
 
             match self.store.load_one_index(self.index_ctx(snapshot.marker))? {
                 Some(new_snapshot) => {
-                    *snapshot = new_snapshot;
+                    cursor = snapshot.resume_after_miss(new_snapshot);
                     self.clear_cache();
                 }
                 None => return Ok(None),
@@ -361,8 +363,10 @@ where
     ) -> Result<bool> {
         let mut snapshot = self.snapshot.borrow_mut();
         let mut searched = None;
+        let mut cursor = load_index::IndexCursor::default();
         loop {
-            for (idx, index) in snapshot.indices.iter().enumerate() {
+            for idx in cursor.take_indices(snapshot.indices.len()) {
+                let index = &snapshot.indices[idx];
                 let contains = match index.contains(id) {
                     Ok(contains) => contains,
                     Err(_) if ignore_index_errors => false,
@@ -385,7 +389,7 @@ where
                 ..self.index_ctx(snapshot.marker)
             }) {
                 Ok(Some(new_snapshot)) => {
-                    *snapshot = new_snapshot;
+                    cursor = snapshot.resume_after_miss(new_snapshot);
                     self.clear_cache();
                 }
                 Ok(None) => return Ok(false), // nothing more to load, or our refresh mode doesn't allow disk refreshes
@@ -432,10 +436,12 @@ where
 
         let mut snapshot = self.snapshot.borrow_mut();
         let mut inflate = self.inflate.borrow_mut();
+        let mut cursor = load_index::IndexCursor::default();
         'outer: loop {
             {
                 let marker = snapshot.marker;
-                'indices: for (idx, index) in snapshot.indices.iter_mut().enumerate() {
+                'indices: for idx in cursor.take_indices(snapshot.indices.len()) {
+                    let index = &mut snapshot.indices[idx];
                     if let Some(handle::index_lookup::Outcome {
                         object_index:
                             handle::IndexForObjectInPack {
@@ -501,7 +507,7 @@ where
                 let Some(new_snapshot) = self.store.load_one_index(self.index_ctx(snapshot.marker))? else {
                     return Ok(None);
                 };
-                *snapshot = new_snapshot;
+                cursor = snapshot.resume_after_miss(new_snapshot);
                 self.clear_cache();
             }
         }
