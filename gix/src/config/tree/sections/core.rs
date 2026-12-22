@@ -1,6 +1,6 @@
 use crate::{
     config,
-    config::tree::{Core, Key, Section, keys},
+    config::tree::{Core, Key, Section, gitoxide, keys},
 };
 
 impl Core {
@@ -106,6 +106,15 @@ impl Core {
     /// The `core.sshCommand` key.
     pub const SSH_COMMAND: keys::Executable = keys::Executable::new_executable("sshCommand", &config::Tree::CORE)
         .with_environment_override("GIT_SSH_COMMAND");
+    /// The `core.useNanosec` key.
+    ///
+    /// With `core.checkStat=minimal`, Gitoxide keeps whole-second racy checks so same-second edits
+    /// can still be detected. Git 2.98 uses the configured precision for that check.
+    /// Filesystem caveats are described in Git's [Racy Git documentation](https://github.com/git/git/blob/v2.98.0/Documentation/technical/racy-git.adoc).
+    pub const USE_NANOSEC: keys::Boolean = keys::Boolean::new_boolean("useNanosec", &config::Tree::CORE)
+        .with_default(b"false")
+        .with_fallback(&gitoxide::Core::USE_NSEC)
+        .with_note("Use nanosecond precision for ctime and mtime. This can cause extra checks on filesystems with inconsistent subsecond timestamps");
     /// The `core.useReplaceRefs` key.
     pub const USE_REPLACE_REFS: keys::Boolean = keys::Boolean::new_boolean("useReplaceRefs", &config::Tree::CORE)
         .with_environment_override("GIT_NO_REPLACE_OBJECTS");
@@ -168,6 +177,7 @@ impl Section for Core {
             &Self::EXCLUDES_FILE,
             &Self::ATTRIBUTES_FILE,
             &Self::SSH_COMMAND,
+            &Self::USE_NANOSEC,
             &Self::USE_REPLACE_REFS,
             &Self::COMMIT_GRAPH,
             #[cfg(feature = "attributes")]

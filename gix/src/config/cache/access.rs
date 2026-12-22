@@ -344,7 +344,10 @@ impl Cache {
         use crate::config::tree::gitoxide;
         Ok(gix_index::entry::stat::Options {
             trust_ctime: self.boolean("core.trustCTime", &Core::TRUST_C_TIME, true)?,
-            use_nsec: self.boolean("gitoxide.core.useNsec", &gitoxide::Core::USE_NSEC, false)?,
+            use_nsec: match self.boolean_with_filter(&Core::USE_NANOSEC, |_| true)? {
+                Some(enabled) => enabled,
+                None => self.boolean("gitoxide.core.useNsec", &gitoxide::Core::USE_NSEC, false)?,
+            },
             use_stdev: self.boolean("gitoxide.core.useStdev", &gitoxide::Core::USE_STDEV, false)?,
             check_stat: self
                 .apply_leniency(

@@ -123,7 +123,7 @@ mod subsections {
             );
         /// The `gitoxide.core.useNsec` key.
         pub const USE_NSEC: keys::Boolean = keys::Boolean::new_boolean("useNsec", &Gitoxide::CORE)
-            .with_note("A runtime version of the USE_NSEC build flag.");
+            .with_note("Fallback for core.useNanosec when it is unset.");
 
         /// The `gitoxide.core.useStdev` key.
         pub const USE_STDEV: keys::Boolean = keys::Boolean::new_boolean("useStdev", &Gitoxide::CORE)
