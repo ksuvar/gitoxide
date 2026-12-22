@@ -16,6 +16,8 @@ impl File {
     /// `gitdir` and `gitdir/i` conditions match the strictly resolved Git directory first, then its absolute spelling
     /// without resolving symlinks. A relative Git directory requires a working directory in
     /// [`conditional::Context`]. On Windows, drive-less rooted include paths use the current drive.
+    /// `hostname:<glob>` matches the OS-provided hostname case-sensitively, even outside a repository.
+    /// Run `git var GIT_HOSTNAME` to see the hostname Git uses, which may be short or fully qualified.
     ///
     /// # Limitations
     ///
@@ -204,6 +206,7 @@ fn include_condition_match(
             gix_glob::wildmatch::Mode::IGNORE_CASE,
         ),
         b"onbranch" => Ok(onbranch_matches(condition, options.conditional).is_some()),
+        b"hostname" => Ok(hostname_matches(condition)),
         b"hasconfig" => {
             let mut tokens = condition.splitn(2, |b| *b == b':');
             let (key_glob, value_glob) = match (tokens.next(), tokens.next()) {
@@ -232,6 +235,49 @@ fn include_condition_match(
         }
         _ => Ok(false),
     }
+}
+
+fn hostname_matches(pattern: &BStr) -> bool {
+    let mut hostname = [0; 256];
+    if !read_hostname(&mut hostname) {
+        return false;
+    }
+    // A truncated hostname can be returned without a terminator.
+    let end = hostname
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(hostname.len() - 1);
+    gix_glob::wildmatch(pattern, hostname[..end].as_bstr(), gix_glob::wildmatch::Mode::empty())
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn read_hostname(hostname: &mut [u8; 256]) -> bool {
+    // SAFETY: The buffer is writable for the supplied length.
+    unsafe { libc::gethostname(hostname.as_mut_ptr().cast(), hostname.len()) == 0 }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn read_hostname(hostname: &mut [u8; 256]) -> bool {
+    use windows_sys::Win32::Networking::WinSock::{WSACleanup, WSADATA, WSAStartup, gethostname};
+
+    let mut data = WSADATA::default();
+    let len = i32::try_from(hostname.len()).expect("the fixed hostname buffer length fits in i32");
+    // SAFETY: Both output buffers are valid, and each successful startup is paired with cleanup.
+    unsafe {
+        if WSAStartup(0x0202, &mut data) != 0 {
+            return false;
+        }
+        let result = gethostname(hostname.as_mut_ptr(), len);
+        WSACleanup();
+        result == 0
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_hostname(_hostname: &mut [u8; 256]) -> bool {
+    false
 }
 
 fn onbranch_matches(

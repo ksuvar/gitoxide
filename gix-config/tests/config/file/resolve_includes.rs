@@ -38,6 +38,24 @@ fn missing_includes_are_ignored_by_default() -> TestResult {
     Ok(())
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn hostname_conditions_work_without_repository_context() -> TestResult {
+    let fixture = crate::scripted_fixture_read_only("hostname-include.sh")?;
+    let mut config = gix_config::File::from_path_no_includes(fixture.join("shared.config"), gix_config::Source::User)?;
+    config.resolve_includes(init::Options {
+        includes: file::includes::Options::follow_without_conditional(Some(&fixture)),
+        ..Default::default()
+    })?;
+    let expected = std::fs::read_to_string(fixture.join("expected"))?;
+    assert_eq!(
+        config.raw_values("test.value")?,
+        expected.lines().map(crate::file::bstring).collect::<Vec<_>>(),
+        "only the matching hostname glob loads its machine-specific file"
+    );
+    Ok(())
+}
+
 #[test]
 fn observer_reports_active_missing_empty_and_nested_includes() -> crate::Result {
     let dir = gix_testtools::tempfile::tempdir()?;
