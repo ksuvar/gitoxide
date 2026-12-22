@@ -24,6 +24,9 @@ pub mod extension;
 ///
 pub mod entry;
 
+pub mod path_list;
+pub use path_list::PathList;
+
 mod access;
 
 ///
@@ -242,6 +245,18 @@ mod impls {
 }
 
 pub(crate) mod util {
+    pub fn write_varint(out: &mut Vec<u8>, mut value: usize) {
+        let mut buffer = [0u8; 10];
+        let mut position = buffer.len() - 1;
+        buffer[position] = (value & 0x7f) as u8;
+        while value > 0x7f {
+            value = (value >> 7) - 1;
+            position -= 1;
+            buffer[position] = 0x80 | (value & 0x7f) as u8;
+        }
+        out.extend_from_slice(&buffer[position..]);
+    }
+
     #[inline]
     pub fn var_int(data: &[u8]) -> Option<(u64, &[u8])> {
         let (num, consumed) = gix_utils::decode::leb64_from_read(data).ok()?;
