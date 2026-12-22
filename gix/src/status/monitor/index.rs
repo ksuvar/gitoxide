@@ -8,11 +8,98 @@ use crate::bstr::BStr;
 
 /// An exact index baseline in path and stage order, independent of an open repository.
 pub(super) struct Snapshot {
-    paths: OwnShared<gix_index::PathList>,
-    /// One record per path: raw object ID, mode, status flags, nine stat fields (all
-    /// integers little-endian u32), then one byte recording the racy classification.
+    pub(super) tree: Tree,
+    /// Per entry: status flags and nine stat fields as little-endian u32s, then the racy bit.
     data: Vec<u8>,
+}
+
+/// The part common to a validated HEAD tree and the worktree index, in index order.
+pub(super) struct Tree {
+    pub(super) paths: OwnShared<gix_index::PathList>,
+    pub(super) entries: OwnShared<Vec<u8>>,
     object_hash: gix_hash::Kind,
+}
+
+const MODES: [Mode; 5] = [
+    Mode::FILE,
+    Mode::FILE_EXECUTABLE,
+    Mode::SYMLINK,
+    Mode::COMMIT,
+    Mode::DIR,
+];
+
+impl Tree {
+    pub(super) fn new(
+        index: &gix_index::State,
+        should_interrupt: &dyn Fn() -> bool,
+        cache: Option<&crate::notify::PathCache>,
+    ) -> Result<Self> {
+        let object_hash = index.object_hash();
+        let mut entries = Vec::with_capacity(index.entries().len() * (object_hash.len_in_bytes() + 1));
+        for entry in index.entries() {
+            super::check_interrupted(should_interrupt)?;
+            entries.extend_from_slice(entry.id.as_slice());
+            if let Some(code) = MODES.iter().position(|mode| *mode == entry.mode) {
+                entries.push(code as u8);
+            } else {
+                // A worktree index can contain noncanonical modes. Preserve every bit.
+                entries.push(u8::MAX);
+                entries.extend_from_slice(&entry.mode.bits().to_le_bytes());
+            }
+        }
+        entries.shrink_to_fit();
+        let paths = gix_index::PathList::from_sorted(index.entries().iter().map(|entry| entry.path(index)))?;
+        super::check_interrupted(should_interrupt)?;
+        let paths = match cache {
+            Some(cache) => cache.share(paths),
+            None => OwnShared::new(paths),
+        };
+        Ok(Self {
+            paths,
+            entries: OwnShared::new(entries),
+            object_hash,
+        })
+    }
+
+    pub(super) fn share_entries_with(&mut self, other: &Self) {
+        if self.object_hash == other.object_hash && self.entries == other.entries {
+            self.entries.clone_from(&other.entries);
+        }
+    }
+
+    fn records(&self) -> impl Iterator<Item = (&[u8], Mode)> {
+        let mut cursor = Cursor { data: &self.entries };
+        std::iter::from_fn(move || {
+            if cursor.data.is_empty() {
+                return None;
+            }
+            let id = cursor.take(self.object_hash.len_in_bytes());
+            let code = cursor.take(1)[0];
+            let mode = MODES
+                .get(code as usize)
+                .copied()
+                .unwrap_or_else(|| Mode::from_bits_retain(cursor.u32()));
+            Some((id, mode))
+        })
+    }
+
+    /// Only HEAD trees are expanded. They have no conflict stages, stat data or index flags.
+    pub(super) fn expand(&self, should_interrupt: &dyn Fn() -> bool) -> Result<gix_index::State> {
+        let mut index = gix_index::State::new(self.object_hash);
+        let mut paths = self.paths.cursor();
+        for (id, mode) in self.records() {
+            super::check_interrupted(should_interrupt)?;
+            let path = paths.next_path().expect("each compact tree entry has one path");
+            index.dangerously_push_entry(
+                Stat::default(),
+                gix_hash::ObjectId::try_from(id)?,
+                Flags::empty(),
+                mode,
+                path,
+            );
+        }
+        Ok(index)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -31,14 +118,12 @@ impl Snapshot {
         cache: &crate::notify::PathCache,
     ) -> Result<Self> {
         super::check_interrupted(should_interrupt)?;
-        let record_size = index.object_hash().len_in_bytes() + 11 * size_of::<u32>() + 1;
+        let record_size = 10 * size_of::<u32>() + 1;
         let mut data = Vec::with_capacity(index.entries().len() * record_size);
         for (position, entry) in index.entries().iter().enumerate() {
             super::check_interrupted(should_interrupt)?;
             validate_entry(index, position)?;
-            data.extend_from_slice(entry.id.as_slice());
             for value in [
-                entry.mode.bits(),
                 status_flags(entry.flags).bits(),
                 entry.stat.mtime.secs,
                 entry.stat.mtime.nsecs,
@@ -56,12 +141,9 @@ impl Snapshot {
             data.push(u8::from(entry.stat.is_racy(index.timestamp(), stat_options)));
         }
         super::check_interrupted(should_interrupt)?;
-        let paths = gix_index::PathList::from_sorted(index.entries().iter().map(|entry| entry.path(index)))?;
-        super::check_interrupted(should_interrupt)?;
         Ok(Self {
-            paths: cache.share(paths),
+            tree: Tree::new(index, should_interrupt, Some(cache))?,
             data,
-            object_hash: index.object_hash(),
         })
     }
 
@@ -73,11 +155,9 @@ impl Snapshot {
         mut callback: impl FnMut(&BStr, Change),
     ) -> Result {
         super::check_interrupted(should_interrupt)?;
-        let mut cursor = Cursor {
-            data: &self.data,
-            hash_len: self.object_hash.len_in_bytes(),
-        };
-        let mut paths = self.paths.cursor();
+        let mut metadata = Cursor { data: &self.data };
+        let mut cursor = self.tree.records().map(|(id, mode)| metadata.record(id, mode));
+        let mut paths = self.tree.paths.cursor();
         let mut previous = paths.next_path().zip(cursor.next());
         let mut position = 0;
         loop {
@@ -178,16 +258,10 @@ struct Record<'a> {
 
 struct Cursor<'a> {
     data: &'a [u8],
-    hash_len: usize,
 }
 
 impl<'a> Cursor<'a> {
-    fn next(&mut self) -> Option<Record<'a>> {
-        if self.data.is_empty() {
-            return None;
-        }
-        let id = self.take(self.hash_len);
-        let mode = Mode::from_bits_retain(self.u32());
+    fn record(&mut self, id: &'a [u8], mode: Mode) -> Record<'a> {
         let flags = Flags::from_bits_retain(self.u32());
         let stat = Stat {
             mtime: stat::Time {
@@ -205,13 +279,13 @@ impl<'a> Cursor<'a> {
             size: self.u32(),
         };
         let racy = self.take(1)[0] != 0;
-        Some(Record {
+        Record {
             id,
             mode,
             flags,
             stat,
             racy,
-        })
+        }
     }
 
     fn take(&mut self, length: usize) -> &'a [u8] {
@@ -265,6 +339,37 @@ mod tests {
     }
 
     #[test]
+    fn compact_tree_expands_all_leaf_modes_and_raw_paths() -> TestResult {
+        let mut tree = state(&[b"file", b"run", b"sub", b"\xfflink"]);
+        for (i, mode) in [Mode::FILE, Mode::FILE_EXECUTABLE, Mode::COMMIT, Mode::SYMLINK]
+            .into_iter()
+            .enumerate()
+        {
+            tree.entries_mut()[i].mode = mode;
+            tree.entries_mut()[i].id = gix_hash::ObjectId::try_from(&[i as u8; 20][..])?;
+        }
+        let compact = Tree::new(&tree, &|| false, None)?;
+        assert_eq!(
+            compact.entries.len(),
+            4 * 21,
+            "each tree leaf needs only a SHA-1 digest and a mode byte"
+        );
+        assert!(compact.expand(&|| true).is_err(), "cancellation stops expansion");
+        let expanded = compact.expand(&|| false)?;
+        assert_eq!(
+            expanded.entries(),
+            tree.entries(),
+            "mode, object, stat, flags and path ranges agree"
+        );
+        assert_eq!(
+            expanded.path_backing(),
+            tree.path_backing(),
+            "Git path bytes are unchanged"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn only_identical_paths_share_storage_across_index_versions() -> TestResult {
         let cache = Default::default();
         let capture = |index: &gix_index::State| Snapshot::new(index, stat::Options::default(), &|| false, &cache);
@@ -273,21 +378,21 @@ mod tests {
         index.entries_mut()[0].stat.size += 1;
         let after = capture(&index)?;
         assert!(
-            OwnShared::ptr_eq(&before.paths, &after.paths),
+            OwnShared::ptr_eq(&before.tree.paths, &after.tree.paths),
             "stat updates reuse the paths"
         );
         assert_ne!(before.data, after.data, "the baseline metadata remains independent");
         let renamed = capture(&state(&[b"File"]))?;
         assert!(
-            !OwnShared::ptr_eq(&before.paths, &renamed.paths),
+            !OwnShared::ptr_eq(&before.tree.paths, &renamed.tree.paths),
             "case-only changes retain both spellings"
         );
         assert_eq!(
-            before.paths.cursor().next_path(),
+            before.tree.paths.cursor().next_path(),
             Some(BStr::new("file")),
             "the old snapshot is immutable"
         );
-        let weak = OwnShared::downgrade(&renamed.paths);
+        let weak = OwnShared::downgrade(&renamed.tree.paths);
         drop(renamed);
         assert!(weak.upgrade().is_none(), "the checkout does not retain unused paths");
         Ok(())
@@ -366,6 +471,12 @@ mod tests {
                 "{flag:?} changes status eligibility even when object IDs match"
             );
         }
+        let mut unusual = previous.clone();
+        unusual.entries_mut()[0].mode = Mode::from_bits_retain(0o100664);
+        assert!(
+            changes(&unusual, &unusual)?.is_empty(),
+            "noncanonical index modes round-trip exactly"
+        );
         let mut current = previous.clone();
         current.entries_mut()[0].mode = Mode::COMMIT;
         assert_eq!(
@@ -454,8 +565,8 @@ mod tests {
         let previous = state(&[&first, &second]);
         let snapshot = Snapshot::new(&previous, stat::Options::default(), &|| false, &Default::default())?;
         assert!(
-            snapshot.data.len() + snapshot.paths.storage_size() < 65_536 + 180,
-            "shared byte prefixes are stored once, with 65 metadata bytes per SHA-1 entry"
+            snapshot.data.len() + snapshot.tree.entries.len() + snapshot.tree.paths.storage_size() < 65_536 + 180,
+            "shared byte prefixes are stored once, with 62 metadata bytes per SHA-1 entry"
         );
         assert!(
             changes(&previous, &previous)?.is_empty(),
@@ -485,7 +596,7 @@ mod tests {
             .collect();
         let index = state(&paths.iter().map(String::as_bytes).collect::<Vec<_>>());
         let snapshot = Snapshot::new(&index, stat::Options::default(), &|| false, &Default::default())?;
-        let retained = snapshot.data.capacity() + snapshot.paths.storage_size();
+        let retained = snapshot.data.capacity() + snapshot.tree.entries.capacity() + snapshot.tree.paths.storage_size();
         let native = std::mem::size_of_val(index.entries()) + index.path_backing().len();
         eprintln!(
             "status index baseline: {retained} retained bytes for {} paths, versus {native} native index bytes ({:.1}% reduction)",
@@ -570,6 +681,12 @@ mod tests {
         let mut bytes = [0; 32];
         bytes[31] = 1;
         current.entries_mut()[0].id = gix_hash::ObjectId::try_from(&bytes[..])?;
+        let compact = Tree::new(&current, &|| false, None)?;
+        assert_eq!(
+            compact.expand(&|| false)?.entries(),
+            current.entries(),
+            "SHA-256 survives expansion"
+        );
         assert_eq!(
             changes(&previous, &current)?,
             [(

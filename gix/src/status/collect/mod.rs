@@ -78,7 +78,7 @@ impl<P: gix_utils::progress::Progress> Platform<'_, P> {
     }
 
     /// Collect owned changes, joining all scoped work before returning on success or failure.
-    /// Borrow `tree_index` to reuse an already expanded head tree when available.
+    /// Consume the expanded `tree_index` during staged collection so it can be freed before scanning the worktree.
     /// Set `recorder.retain_needs_update` to keep stat-only index updates as candidates for later copy detection.
     pub(super) fn collect_internal(
         mut self,
@@ -86,7 +86,7 @@ impl<P: gix_utils::progress::Progress> Platform<'_, P> {
         staged: bool,
         unstaged: bool,
         should_interrupt: &(dyn Fn() -> bool + Sync),
-        tree_index: Option<&gix_index::State>,
+        tree_index: Option<gix_index::State>,
         mut recorder: Recorder<'_>,
     ) -> Result<Vec<Item>> {
         let interrupted = || {
@@ -107,7 +107,6 @@ impl<P: gix_utils::progress::Progress> Platform<'_, P> {
             ),
         };
         if staged && let Some(tree_id) = self.head_tree {
-            let uncached_tree_index;
             let tree_index = match tree_index {
                 Some(index) => index,
                 None => {
@@ -119,8 +118,7 @@ impl<P: gix_utils::progress::Progress> Platform<'_, P> {
                             .or_raise(|| message("could not resolve HEAD tree for status"))?
                             .into(),
                     };
-                    uncached_tree_index = self.repo.index_from_tree(&tree_id)?.into();
-                    &uncached_tree_index
+                    self.repo.index_from_tree(&tree_id)?.into()
                 }
             };
             let mut pathspec = self
@@ -130,7 +128,7 @@ impl<P: gix_utils::progress::Progress> Platform<'_, P> {
             interrupted()?;
             self.repo
                 .tree_index_status_from_index(
-                    tree_index,
+                    &tree_index,
                     &index,
                     Some(&mut pathspec),
                     self.tree_index_renames,
