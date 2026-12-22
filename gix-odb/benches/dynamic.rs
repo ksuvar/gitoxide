@@ -171,6 +171,54 @@ fn bench_lookup(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_search_order(c: &mut Criterion) {
+    let dir = gix_testtools::scripted_fixture_read_only("make_overlapping_packs.sh").expect("ten ordered packs");
+    let hash = gix_testtools::object_hash();
+    let blob_id = |data: &[u8]| gix_object::compute_hash(hash, gix_object::Kind::Blob, data).expect("valid blob");
+    let mut group = c.benchmark_group("dynamic/search-order");
+    for (layout, path) in [("local", ".git/objects"), ("alternate", "primary/objects")] {
+        let objects = dir.join(path);
+        // Exclude the initial directory scan and the refresh on a miss, leaving all ten indices cold.
+        let open = || {
+            let mut handle = gix_odb::at(&objects, hash).expect("fixture opens");
+            handle
+                .store_ref()
+                .alternate_db_paths()
+                .expect("pack discovery succeeds");
+            handle.refresh = gix_odb::store::RefreshMode::Never;
+            handle
+        };
+        for (case, id) in [
+            ("first", blob_id(b"shared\n")),
+            ("last", blob_id(b"in-9\n")),
+            ("missing", hash.null()),
+            ("loose", blob_id(b"loose\n")),
+        ] {
+            if layout == "local" && case == "loose" {
+                continue;
+            }
+            let lookup = |handle: &gix_odb::Handle| {
+                gix_odb::Header::try_header(handle, black_box(&id)).expect("header lookup succeeds")
+            };
+            let warm = open();
+            assert_eq!(lookup(&warm).is_some(), case != "missing", "expected lookup outcome");
+            if matches!(case, "first" | "last") {
+                assert_eq!(
+                    warm.store_ref().metrics().open_reachable_indices,
+                    if case == "first" { 1 } else { 10 },
+                    "the hit must occur in the intended pack"
+                );
+            }
+            group.bench_function(format!("{layout}/cold-{case}"), |b| {
+                b.iter_batched_ref(open, |handle| lookup(handle), criterion::BatchSize::SmallInput);
+            });
+            if case == "last" {
+                group.bench_function(format!("{layout}/warm-hit"), |b| b.iter(|| lookup(&warm)));
+            }
+        }
+    }
+}
+
 fn bench_missing(c: &mut Criterion) {
     let mut group = c.benchmark_group("dynamic/missing");
     let fixture = populated_fixture(true);
@@ -478,6 +526,7 @@ criterion_group!(
     bench_open,
     bench_growth,
     bench_lookup,
+    bench_search_order,
     bench_missing,
     bench_prefix,
     bench_post_publication,

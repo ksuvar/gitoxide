@@ -42,6 +42,7 @@ where
             id = self.store.replacements[pos].1.as_ref();
         }
 
+        let mut searched = None;
         'outer: loop {
             {
                 let marker = snapshot.marker;
@@ -78,6 +79,7 @@ where
                                     // The pack wasn't available anymore so we are supposed to try another round with a fresh index
                                     match self.store.load_one_index(self.index_ctx(marker).force_refresh())? {
                                         Some(new_snapshot) => {
+                                            searched = None;
                                             *snapshot = new_snapshot;
                                             self.clear_cache();
                                             continue 'outer;
@@ -166,7 +168,7 @@ where
                 }
             }
 
-            for lodb in snapshot.loose_dbs.iter() {
+            for lodb in snapshot.loose_dbs_for_lookup(&mut searched) {
                 if let Some(header) = lodb.try_header(id)? {
                     return Ok(Some(header.into()));
                 }

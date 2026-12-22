@@ -15,15 +15,24 @@ use gix_error::{ErrorExt, Message, Result};
 use crate::store::{IndexCtx, RefreshMode, handle, types};
 
 pub(crate) struct Snapshot {
-    /// Indices ready for object lookup or contains checks, ordered usually by modification data, recent ones first.
+    /// Loaded indices, initially largest first. A hit moves its index to the front.
     pub(crate) indices: Vec<handle::IndexLookup>,
-    /// A set of loose objects dbs to search once packed objects weren't found.
-    pub(crate) loose_dbs: Arc<Vec<crate::loose::Store>>,
+    /// The catalog index these pack lookups and loose databases belong to.
+    pub(crate) index: Arc<SlotMapIndex>,
     /// remember what this state represents and to compare to other states.
     pub(crate) marker: types::SlotIndexMarker,
 }
 
 impl Snapshot {
+    /// Probe loose objects before opening more indices, but only once per lookup until a refresh changes the catalog.
+    pub(crate) fn loose_dbs_for_lookup(&self, searched: &mut Option<Arc<SlotMapIndex>>) -> &[crate::loose::Store] {
+        if searched.as_ref().is_some_and(|index| Arc::ptr_eq(index, &self.index)) {
+            return &[];
+        }
+        *searched = Some(Arc::clone(&self.index));
+        &self.index.loose_dbs
+    }
+
     /// Return whether this snapshot observes a different store state than `marker`.
     /// Loading or refreshing indices can change it; reordering indices within the snapshot does not.
     pub(crate) fn store_state_changed_since(&self, marker: types::SlotIndexMarker) -> bool {
@@ -893,7 +902,7 @@ impl super::Store {
 
             return Snapshot {
                 indices,
-                loose_dbs: Arc::clone(&index.loose_dbs),
+                index: Arc::clone(index),
                 marker,
             };
         }
@@ -973,6 +982,36 @@ impl Ord for Either {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loose_misses_only_apply_to_one_lookup_and_catalog() -> gix_error::TestResult {
+        let dir = gix_testtools::scripted_fixture_read_only("make_overlapping_packs.sh")?;
+        let handle = crate::at(dir.join("primary/objects"), gix_testtools::object_hash())?;
+        let store = handle.store_ref();
+        let mut searched = None;
+        assert!(
+            store.collect_snapshot().loose_dbs_for_lookup(&mut searched).is_empty(),
+            "the initial catalog has no known directories"
+        );
+        store.alternate_db_paths()?;
+        let snapshot = store.collect_snapshot();
+        assert_eq!(
+            snapshot.loose_dbs_for_lookup(&mut searched).len(),
+            2,
+            "a changed catalog makes both directories searchable"
+        );
+        let loaded = store.load_all_indices()?;
+        assert!(
+            loaded.loose_dbs_for_lookup(&mut searched).is_empty(),
+            "loading more indices doesn't require another filesystem probe"
+        );
+        assert_eq!(
+            loaded.loose_dbs_for_lookup(&mut None).len(),
+            2,
+            "a new lookup starts fresh"
+        );
+        Ok(())
+    }
 
     #[test]
     fn shared_refresh_preserves_error_details() {

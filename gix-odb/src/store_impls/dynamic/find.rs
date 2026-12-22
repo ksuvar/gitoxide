@@ -138,6 +138,7 @@ where
             id = self.store.replacements[pos].1.as_ref();
         }
 
+        let mut searched = None;
         'outer: loop {
             {
                 let marker = snapshot.marker;
@@ -174,6 +175,7 @@ where
                                     // The pack wasn't available anymore so we are supposed to try another round with a fresh index
                                     match self.store.load_one_index(self.index_ctx(marker).force_refresh())? {
                                         Some(new_snapshot) => {
+                                            searched = None;
                                             *snapshot = new_snapshot;
                                             self.clear_cache();
                                             continue 'outer;
@@ -322,7 +324,7 @@ where
                 }
             }
 
-            for lodb in snapshot.loose_dbs.iter() {
+            for lodb in snapshot.loose_dbs_for_lookup(&mut searched) {
                 // TODO: remove this double-lookup once the borrow checker allows it.
                 if lodb.contains(id) {
                     return lodb.try_find(id, buffer).map(|obj| obj.map(|obj| (obj, None)));
@@ -358,6 +360,7 @@ where
         ignore_index_errors: bool,
     ) -> Result<bool> {
         let mut snapshot = self.snapshot.borrow_mut();
+        let mut searched = None;
         loop {
             for (idx, index) in snapshot.indices.iter().enumerate() {
                 let contains = match index.contains(id) {
@@ -371,7 +374,7 @@ where
                 }
             }
 
-            for lodb in snapshot.loose_dbs.iter() {
+            for lodb in snapshot.loose_dbs_for_lookup(&mut searched) {
                 if lodb.contains(id) {
                     return Ok(true);
                 }
