@@ -27,19 +27,20 @@ impl<'repo> Pipeline<'repo> {
     /// Extract options from `repo` that are needed to properly drive a standard git filter pipeline.
     /// Round-trip safety checks and external drivers only use configuration accepted by the repository's section filter.
     pub fn options(repo: &'repo Repository) -> Result<gix_filter::pipeline::Options> {
+        use gix_filter::pipeline::CrlfRoundTripCheck;
+
         let config = &repo.config.resolved;
         let encodings = Core::CHECK_ROUND_TRIP_ENCODING
             .try_into_encodings(config.string_filter("core.checkRoundtripEncoding", repo.filter_config_section()))?;
         let safe_crlf = config
-            .string_filter("core.safecrlf", repo.filter_config_section())
-            .map(|value| Core::SAFE_CRLF.try_into_safecrlf(value))
-            .transpose()
-            .map(Option::unwrap_or_default)
-            .with_lenient_default_value(
-                repo.config.lenient_config,
-                // in lenient mode, we prefer the safe option, instead of just (trying) to output warnings.
-                gix_filter::pipeline::CrlfRoundTripCheck::Fail,
-            )?;
+            .strings_implicit_filter(Core::SAFE_CRLF, repo.filter_config_section())
+            .into_iter()
+            .flatten()
+            .try_fold(CrlfRoundTripCheck::default(), |_, value| {
+                Core::SAFE_CRLF
+                    .try_into_safecrlf_implicit(value)
+                    .with_lenient_default_value(repo.config.lenient_config, CrlfRoundTripCheck::Fail)
+            })?;
         let auto_crlf = config
             .string("core.autocrlf")
             .map(|value| Core::AUTO_CRLF.try_into_autocrlf(value))
@@ -73,6 +74,11 @@ impl<'repo> Pipeline<'repo> {
     /// Return the repository this pipeline is associated with.
     pub fn repo(&self) -> &'repo Repository {
         self.repo
+    }
+
+    /// Set the CRLF round-trip policy for subsequent conversions to Git form.
+    pub fn set_crlf_roundtrip_check(&mut self, check: gix_filter::pipeline::CrlfRoundTripCheck) {
+        self.inner.options_mut().crlf_roundtrip_check = check;
     }
 
     /// Detach the repository and obtain the individual functional parts.

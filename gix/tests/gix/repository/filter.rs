@@ -447,3 +447,140 @@ fn pipeline_with_autocrlf() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn pipeline_with_safecrlf_modes() -> TestResult {
+    use gix_filter::pipeline::CrlfRoundTripCheck;
+
+    for (case, mode) in [
+        ("implicit-safecrlf", CrlfRoundTripCheck::Fail),
+        ("mixed-case-safecrlf", CrlfRoundTripCheck::Warn),
+    ] {
+        let fixture = gix_testtools::scripted_fixture_read_only_with_args("make_filter_config_repo.sh", [case])?;
+        let repo = gix::open_opts(&fixture, crate::restricted().strict_config(true))?;
+        let (mut pipe, index) = repo.filter_pipeline(None)?;
+        let input = std::fs::File::open(fixture.join("file"))?;
+        let git_succeeded = std::fs::read_to_string(fixture.join("git-status"))?.trim() == "0";
+        assert_eq!(
+            pipe.convert_to_git(input, Path::new("file"), &index).is_ok(),
+            git_succeeded,
+            "safecrlf accepts or rejects a lossy conversion as Git does in {case}"
+        );
+        assert_eq!(
+            gix::filter::Pipeline::options(&repo)?.crlf_roundtrip_check,
+            mode,
+            "safecrlf selects the requested round-trip mode in {case}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn pipeline_validates_overridden_safecrlf() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only_with_args(
+        "make_filter_config_repo.sh",
+        ["invalid-safecrlf-before-implicit"],
+    )?;
+    let repo = gix::open_opts(&fixture, crate::restricted().strict_config(true))?;
+    let git_succeeded = std::fs::read_to_string(fixture.join("git-status"))?.trim() == "0";
+    assert_eq!(
+        gix::filter::Pipeline::options(&repo).is_ok(),
+        git_succeeded,
+        "an invalid earlier core.safecrlf value is an error in strict mode"
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "status")]
+fn safecrlf_does_not_prevent_status_or_diff() -> TestResult {
+    use gix::diff::blob::{ResourceKind, pipeline::WorktreeRoots};
+
+    let fixture =
+        gix_testtools::scripted_fixture_read_only_with_args("make_filter_config_repo.sh", ["safecrlf-status"])?;
+    let repo = gix::open_opts(&fixture, crate::restricted())?;
+    let git_reports_changes = !std::fs::read(fixture.join("git-status"))?.is_empty();
+    assert_eq!(
+        repo.is_dirty()?,
+        git_reports_changes,
+        "status reports a modified CRLF file"
+    );
+    let git_reports_same = !std::fs::read(fixture.join("git-status-same"))?.is_empty();
+    assert!(
+        !git_reports_same,
+        "the CRLF worktree form matches the staged LF contents"
+    );
+    let mut status = repo.status(gix::progress::Discard)?.into_iter(["same".into()])?;
+    assert_eq!(
+        status.next().transpose()?.is_some(),
+        git_reports_same,
+        "status compares the normalized contents of the CRLF file"
+    );
+
+    let mut diff = repo.diff_resource_cache(
+        gix::diff::blob::pipeline::Mode::ToGit,
+        WorktreeRoots {
+            old_root: None,
+            new_root: Some(fixture.clone()),
+        },
+    )?;
+    let kind = ResourceKind::NewOrDestination;
+    diff.set_resource(
+        None,
+        gix::object::tree::EntryKind::Blob,
+        "file".into(),
+        kind,
+        &repo.objects,
+    )?;
+    let git_diff = std::fs::read(fixture.join("git-diff"))?;
+    let git_added_line = git_diff
+        .lines_with_terminator()
+        .find(|line| line.starts_with(b"+modified"))
+        .and_then(|line| line.strip_prefix(b"+"))
+        .expect("Git diffs the edited line despite the lossy conversion");
+    let data = diff.resource(kind).expect("the worktree file is diffable").data;
+    assert_eq!(
+        data.as_slice(),
+        Some(git_added_line),
+        "diff sees the same normalized form of the edited CRLF file as Git"
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "blame")]
+fn blame_can_normalize_an_unsaved_crlf_buffer() -> TestResult {
+    use std::io::Read;
+
+    let fixture =
+        gix_testtools::scripted_fixture_read_only_with_args("make_filter_config_repo.sh", ["safecrlf-status"])?;
+    let repo = gix::open_opts(&fixture, crate::restricted())?;
+    let (mut pipe, index) = repo.filter_pipeline(None)?;
+    pipe.set_crlf_roundtrip_check(gix_filter::pipeline::CrlfRoundTripCheck::Skip);
+    let mut contents = Vec::new();
+    pipe.convert_to_git(b"original\r\n".as_slice(), Path::new("same"), &index)?
+        .read_to_end(&mut contents)?;
+    let blame = repo.blame_file(
+        "same".into(),
+        gix::blame::Start::Contents {
+            first_suspect: repo.head_id()?.detach(),
+            contents: contents.into(),
+        },
+        Default::default(),
+    )?;
+    let git_blame = std::fs::read(fixture.join("git-blame"))?;
+    let git_commit_id = git_blame
+        .split(|byte| *byte == b' ')
+        .next()
+        .expect("Git reports a commit");
+    assert_eq!(
+        blame
+            .entries
+            .first()
+            .expect("blame reports the buffer's line")
+            .commit_id,
+        gix::ObjectId::from_hex(git_commit_id)?,
+        "both blame the same commit for the normalized CRLF content"
+    );
+    Ok(())
+}

@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -eu -o pipefail
+
+# Compare how Git applies core.safecrlf when staging, diffing, and merging.
+git init -q
+printf 'hi\r\n' >file
+case "$1" in
+    implicit-safecrlf|mixed-case-safecrlf|invalid-safecrlf-before-implicit)
+        # With input mode, normalization would lose the worktree's CRLF.
+        printf '[core]\n  autocrlf = input\n  safecrlf = false\n[core]\n' >>.git/config
+        case "$1" in
+            implicit-safecrlf) printf '  safecrlf\n' ;;
+            mixed-case-safecrlf) printf '  safecrlf = WaRn\n' ;;
+            invalid-safecrlf-before-implicit) printf '  safecrlf = invalid\n[core]\n  safecrlf\n' ;;
+        esac >>.git/config
+        status=0
+        git add file >/dev/null 2>&1 || status=$?
+        printf '%s\n' "$status" >git-status
+        exit 0
+        ;;
+    safecrlf-status)
+        git config core.autocrlf input
+        git config core.safecrlf false
+        printf 'original\r\n' >file
+        cp file same
+        git add file same
+        git commit -qm initial
+        printf '[core]\n  safecrlf\n' >>.git/config
+        # Keep the staged sizes and change the timestamps to force content comparison.
+        printf 'modified\r\n' >file
+        touch -t 200001010000 file same
+        git --no-optional-locks status --porcelain -- file >git-status
+        git --no-optional-locks status --porcelain -- same >git-status-same
+        git diff -- file >git-diff
+        git blame --porcelain --contents same -- same >git-blame
+        exit 0
+        ;;
+    safecrlf-merge)
+        git config core.autocrlf false
+        printf 'first\r\nmiddle\r\nlast\r\n' >file
+        git add file
+        git commit -qm base
+        git branch other
+        printf 'ours\r\nmiddle\r\nlast\r\n' >file
+        git commit -qam ours
+        git branch ours
+        git checkout -q other
+        printf 'first\r\nmiddle\r\ntheirs\r\n' >file
+        git commit -qam theirs
+        printf '[core]\n  autocrlf = input\n  safecrlf\n[merge]\n  renormalize = true\n' >>.git/config
+        git merge-tree --write-tree HEAD ours >git-tree
+        exit 0
+        ;;
+    *) exit 1 ;;
+esac
