@@ -2087,6 +2087,7 @@ dependencies = [
  "gix-hashtable",
  "gix-object",
  "gix-odb",
+ "gix-parallel",
  "gix-testtools",
 ]
 
